@@ -37,10 +37,13 @@ HEALTH_FILES = [os.path.expanduser(p) for p in (
 )]
 
 
+SENSOR_NAMES = {}
+
 def get_thermal_temp(kind: str) -> float | None:
     """Find sensor zones by type; thermal_zone indexes vary across devices."""
     try:
-        for zone in glob.glob(os.path.join(THERMAL_ROOT, "thermal_zone*")):
+        readings = []
+        for zone in sorted(glob.glob(os.path.join(THERMAL_ROOT, "thermal_zone*"))):
             try:
                 with open(os.path.join(zone, "type")) as f:
                     zone_type = f.read().strip().lower()
@@ -53,9 +56,14 @@ def get_thermal_temp(kind: str) -> float | None:
                     continue
                 with open(os.path.join(zone, "temp")) as f:
                     value = int(f.read().strip())
-                return round(value / (1000.0 if abs(value) >= 1000 else 1.0), 1)
+                readings.append((round(value / (1000.0 if abs(value) >= 1000 else 1.0), 1), zone_type))
             except (OSError, ValueError):
                 continue
+        if readings:
+            value, name = max(readings)
+            SENSOR_NAMES[kind] = name
+            return value
+        SENSOR_NAMES.pop(kind, None)
     except OSError:
         pass
     return None
@@ -99,15 +107,17 @@ def is_cpu_online(cpu_idx: int) -> bool:
         return os.path.isdir(f"/sys/devices/system/cpu/cpu{cpu_idx}")
 
 
-def get_cpu_idle_us(cpu_idx: int) -> int:
+def get_cpu_idle_us(cpu_idx: int) -> int | None:
     total_us = 0
+    found = False
     for path in glob.glob(f"/sys/devices/system/cpu/cpu{cpu_idx}/cpuidle/state*/time"):
         try:
             with open(path) as f:
                 total_us += int(f.read().strip())
-        except Exception:
-            pass
-    return total_us
+                found = True
+        except (OSError, ValueError):
+            return None
+    return total_us if found else None
 
 
 def get_cpu_freq_mhz(cpu_idx: int) -> Tuple[int, str]:
@@ -163,11 +173,8 @@ def get_mem_info() -> Dict[str, float]:
 
 def probe_port(port: int, timeout: float = 0.15) -> bool:
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect(("127.0.0.1", port))
-        s.close()
-        return True
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
     except Exception:
         return False
 
@@ -213,18 +220,21 @@ def make_bar(percent: float, width: int = 16) -> str:
     return f"{bar_color}{'█' * filled}{C_BG_BAR}{'░' * empty}{C_RESET}"
 
 
-def render_dashboard(idle_prev: List[int], time_prev: float) -> Tuple[List[int], float]:
-    time_now = time.time()
+def render_dashboard(idle_prev: List[int | None], time_prev: float) -> Tuple[List[int | None], float]:
+    time_now = time.monotonic()
     online = [is_cpu_online(i) for i in range(8)]
-    idle_now = [get_cpu_idle_us(i) if online[i] else 0 for i in range(8)]
+    idle_now = [get_cpu_idle_us(i) if online[i] else None for i in range(8)]
     dt_us = max(1.0, (time_now - time_prev) * 1_000_000)
 
     # Per-core utilization
     utils = []
     freqs = []
     for i in range(8):
-        d_idle = max(0, idle_now[i] - idle_prev[i])
-        u = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / dt_us)))) if online[i] else 0.0
+        current, previous = idle_now[i], idle_prev[i]
+        if current is None or previous is None or current < previous or current - previous > dt_us * 1.1:
+            u = None
+        else:
+            u = max(0.0, min(100.0, 100.0 * (1.0 - (current - previous) / dt_us)))
         utils.append(u)
         freqs.append(get_cpu_freq_mhz(i))
 
@@ -234,11 +244,11 @@ def render_dashboard(idle_prev: List[int], time_prev: float) -> Tuple[List[int],
     mem = get_mem_info()
 
     # Checagem de Servicos
-    svc_ssh = probe_port(2222)
-    svc_socks = probe_port(1080)
-    svc_ftp = probe_port(2121)
-    svc_firetv = probe_port(5555)
-    svc_bot = probe_port(8088)
+    svc_ssh = probe_port(int(os.environ.get("A70TOP_SSH_PORT", "2222")))
+    svc_socks = probe_port(int(os.environ.get("A70TOP_SOCKS_PORT", "1080")))
+    svc_ftp = probe_port(int(os.environ.get("A70TOP_FTP_PORT", "2121")))
+    svc_firetv = probe_port(int(os.environ.get("A70TOP_FIRETV_PORT", "5555")))
+    svc_bot = probe_port(int(os.environ.get("A70TOP_BOT_PORT", "8088")))
 
     buf = []
     # Clear screen and move cursor home
@@ -258,11 +268,11 @@ def render_dashboard(idle_prev: List[int], time_prev: float) -> Tuple[List[int],
         f"Bat: {temp_bat_col}{batt_temp_label}{C_RESET} ({health_str}) │ "
         f"Cores: {C_GREEN}{sum(online)} Ativos{C_RESET} │"
     )
-    buf.append(f"{C_CYAN}{sub_line:<82}│{C_RESET}")
+    buf.append(f"{C_CYAN}{sub_line}{C_RESET}")
     buf.append(f"{C_BOLD}{C_CYAN}├────────────────────────────────────────────────────────────────────────┤{C_RESET}")
 
     # 2. Monitor de Processadores (Cores 0 a 7 individualmente)
-    buf.append(f"{C_CYAN}│ {C_BOLD}{C_YELLOW}PROCESSADORES (UTILIZACAO & CLOCKS INDIVIDUAIS){C_RESET}{C_CYAN}                        │{C_RESET}")
+    buf.append(f"{C_CYAN}│ {C_BOLD}{C_YELLOW}PROCESSADORES (USO ESTIMADO & CLOCKS){C_RESET}{C_CYAN}                        │{C_RESET}")
     
     # Renderiza em 4 linhas com 2 colunas cada
     for row in range(4):
@@ -273,15 +283,15 @@ def render_dashboard(idle_prev: List[int], time_prev: float) -> Tuple[List[int],
         u_l = utils[c_left]
         mhz_l, str_l = freqs[c_left]
         tag_l = "Silver"
-        bar_l = make_bar(u_l, width=12)
-        col_left = f"CPU{c_left} [{bar_l}] {u_l:5.1f}% {str_l:>8} ({tag_l})" if online[c_left] else f"CPU{c_left} offline"
+        bar_l = make_bar(u_l or 0, width=12)
+        col_left = f"CPU{c_left} [{bar_l}] {(str(round(u_l, 1)) + "%") if u_l is not None else "N/D"} {str_l:>8} ({tag_l})" if online[c_left] else f"CPU{c_left} offline"
 
         # Coluna Direita (cpu4 a cpu7)
         u_r = utils[c_right]
         mhz_r, str_r = freqs[c_right]
         tag_r = "Gold ⚡" if c_right >= 6 else "Silver"
-        bar_r = make_bar(u_r, width=12)
-        col_right = f"CPU{c_right} [{bar_r}] {u_r:5.1f}% {str_r:>8} ({tag_r})" if online[c_right] else f"CPU{c_right} offline"
+        bar_r = make_bar(u_r or 0, width=12)
+        col_right = f"CPU{c_right} [{bar_r}] {(str(round(u_r, 1)) + "%") if u_r is not None else "N/D"} {str_r:>8} ({tag_r})" if online[c_right] else f"CPU{c_right} offline"
 
         line = f"│ {col_left}  │ {col_right} │"
         buf.append(line)
@@ -327,7 +337,8 @@ def render_dashboard(idle_prev: List[int], time_prev: float) -> Tuple[List[int],
         buf.append(f"│ {'':<68} │")
 
     buf.append(f"{C_BOLD}{C_CYAN}╰────────────────────────────────────────────────────────────────────────╯{C_RESET}")
-    buf.append(f"{C_DIM} [q] Sair · [r] Atualizar · Intervalo: 1.0s · Kernel Sysfs Engine{C_RESET}")
+    buf.append(f"{C_DIM} Sensores: CPU={SENSOR_NAMES.get('cpu', 'N/D')} · bateria={SENSOR_NAMES.get('battery', 'N/D')}{C_RESET}")
+    buf.append(f"{C_DIM} [q] Sair · [r] Atualizar · Intervalo: 1.0s · CPU estimada{C_RESET}")
 
     sys.stdout.write("\n".join(buf) + "\n")
     sys.stdout.flush()
@@ -340,7 +351,7 @@ def main():
     once = "-n" in sys.argv or "--once" in sys.argv
 
     # Primeira leitura de telemetria
-    t0 = time.time()
+    t0 = time.monotonic()
     idle0 = [get_cpu_idle_us(i) for i in range(8)]
     time.sleep(0.5)
 

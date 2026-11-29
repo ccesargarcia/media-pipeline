@@ -81,29 +81,39 @@ SPEAKER_NAMES = (
     "Dona Sadakat", "Senhora Sadakat", "Sadakat Hanım", "Cihan Albora", "Alya Albora",
     "Boran Albora", "Kaya Albora", "Şahin Albora", "Nare Albora", "Deniz Albora",
     "Demir Baybars", "Ecmel Albora", "Güler Haşmetlioğlu", "Dr. Yalçın", "Fidan Albora",
+    "Dr. Burhan", "Dona Alya", "Dona Fidan", "Dona Zerrin", "Dona Meryem",
     "Cihan", "Sadakat", "Alya", "Boran", "Kaya", "İpek", "Şahin", "Nare", "Deniz",
     "Demir", "Ecmel", "Fidan", "Zerrin", "Güler", "Mine", "Yalçın", "Pakize",
-    "Kadir", "Muzaffer", "Halis", "Özkan", "Hamada",
+    "Kadir", "Muzaffer", "Halis", "Özkan", "Hamada", "Erol", "Ümmü", "Vurgun",
+    "Nadim", "Meryem", "Bülent", "Burhan", "Müjgân", "Feyyaz",
+    "Bedo", "Beyto", "Bünyamin", "Engin", "Feraye", "Hasan", "Hera", "İsmet",
+    "Kâtibe", "Neslihan", "Peter", "Rüstem", "Serhat", "Şehmuz", "Vural",
+    "Wilma", "Yıldız", "Hâkim", "Hâkime",
+    "Policial", "Guarda", "Soldado", "Comandante", "Promotor", "Promotora",
+    "Médico", "Médica", "Enfermeiro", "Enfermeira", "Juiz", "Juíza",
+    "Segurança", "Garçom", "Taxista", "Professora", "Escrivã", "Operadora",
+    "Homem", "Homem 1", "Homem 2", "Homem 3", "Mulher", "Mulher 1", "Mulher 2", "Mulher 3",
+    "Menino", "Criança", "Crianças", "Todos", "Ambos", "Ambas", "Cantor", "Cantora",
 )
 SPEAKER_PATTERN = r'(?:\[[^\]\n]+\]|' + '|'.join(re.escape(name) for name in SPEAKER_NAMES) + r')'
 
 
 def strip_speaker_tags(text: str) -> str:
-    # 1. Início de linha (trata tags simples e duplicadas)
+    # 1. Início de linha (preserva hífen de diálogo em falas duplas)
     while True:
-        novo = re.sub(r'^(?:-\s*)?' + SPEAKER_PATTERN + r':\s*', '', text, flags=re.IGNORECASE)
+        novo = re.sub(r'^(-\s*)?' + SPEAKER_PATTERN + r':\s*', r'\1', text, flags=re.IGNORECASE)
         if novo == text:
             break
         text = novo
     # 2. Após quebra de linha (\n ou \N)
     while True:
-        novo = re.sub(r'(\\N|\n)(?:-\s*)?' + SPEAKER_PATTERN + r':\s*', r'\1', text, flags=re.IGNORECASE)
+        novo = re.sub(r'(\\N|\n)(-\s*)?' + SPEAKER_PATTERN + r':\s*', r'\1\2', text, flags=re.IGNORECASE)
         if novo == text:
             break
         text = novo
     # 3. Após barra divisória /
     while True:
-        novo = re.sub(r'(\s*/\s*)(?:-\s*)?' + SPEAKER_PATTERN + r':\s*', r'\1', text, flags=re.IGNORECASE)
+        novo = re.sub(r'(\s*/\s*)(-\s*)?' + SPEAKER_PATTERN + r':\s*', r'\1\2', text, flags=re.IGNORECASE)
         if novo == text:
             break
         text = novo

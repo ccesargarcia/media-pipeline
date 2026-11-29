@@ -19,4 +19,9 @@ nohup socat TCP-LISTEN:5555,fork,reuseaddr TCP:192.168.0.218:5555 </dev/null > ~
 nohup python3 -u ~/whatsapp_bot.py </dev/null > ~/whatsapp_bot.log 2>&1 & disown
 nohup python3 -u ~/monitor_a70_resources.py </dev/null > ~/monitor_a70_resources.log 2>&1 & disown
 
+# Garante Antigravity CLI (agy --remote-control) em segundo plano via tmux com nome termux-a70
+if [ -x "$HOME/.local/bin/agy-bg" ]; then
+    "$HOME/.local/bin/agy-bg" start "termux-a70" >/dev/null 2>&1 || true
+fi
+
 echo "Bridge, WhatsApp Bot & Kuma Resource Monitor started successfully with wake-lock!"
