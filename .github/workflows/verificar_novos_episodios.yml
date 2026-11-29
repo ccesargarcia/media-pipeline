@@ -1,0 +1,190 @@
+name: Verificar e Baixar Novos Episódios (Auto)
+run-name: "🔎 Auto-Check Novos Episódios (${{ inputs.season || 'Terceira Temporada' }})"
+
+on:
+  schedule:
+    # Roda todo dia às 12:00 UTC (09:00 BRT)
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+    inputs:
+      season:
+        description: 'Temporada no FTP'
+        required: false
+        type: choice
+        options:
+          - 'Terceira Temporada'
+          - 'Segunda Temporada'
+        default: 'Terceira Temporada'
+      network_mode:
+        description: 'Modo de rede para conectar ao FTP'
+        required: false
+        type: choice
+        options:
+          - tailscale
+          - vpn
+          - direct
+        default: tailscale
+      lookahead:
+        description: 'Quantos episódios à frente verificar'
+        required: false
+        type: number
+        default: 3
+      dry_run:
+        description: 'Apenas verificar sem disparar download'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: auto-check-uzak-sehir
+  cancel-in-progress: false
+
+jobs:
+  check-and-trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SEASON: ${{ inputs.season || 'Terceira Temporada' }}
+      NETWORK_MODE: ${{ inputs.network_mode || 'tailscale' }}
+      LOOKAHEAD: ${{ inputs.lookahead || 3 }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Conectar ao Tailscale / WireGuard (Galaxy A70)
+        if: ${{ env.NETWORK_MODE == 'tailscale' }}
+        uses: ./.github/actions/tailscale-connect
+        with:
+          ts_authkey: ${{ secrets.TS_AUTHKEY }}
+          oci_ssh_key: ${{ secrets.OCI_SSH_KEY }}
+          openvpn_config: ${{ secrets.OPENVPN_CONFIG }}
+
+      - name: Conectar à VPN (OpenVPN)
+        if: ${{ env.NETWORK_MODE == 'vpn' }}
+        uses: ./.github/actions/openvpn-connect
+        with:
+          config: ${{ secrets.OPENVPN_CONFIG }}
+
+      - name: Verificar último episódio no FTP e checar novos no Turkish123
+        id: check
+        env:
+          FTP_HOST: ${{ (env.NETWORK_MODE == 'vpn' || env.NETWORK_MODE == 'tailscale') && '192.168.0.1' || secrets.FTP_HOST }}
+          FTP_PORT: ${{ (env.NETWORK_MODE == 'vpn' || env.NETWORK_MODE == 'tailscale') && '21' || secrets.FTP_PORT }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          python3 - << 'EOF'
+          import ftplib, os, re, urllib.request, urllib.error
+
+          season = os.environ["SEASON"]
+          ftp_dir = f"/G/Series/Longe demais - {season}"
+          lookahead = max(1, int(os.environ.get("LOOKAHEAD", "3")))
+
+          ftp = ftplib.FTP()
+          ftp.connect(os.environ["FTP_HOST"], int(os.environ.get("FTP_PORT", "21")), timeout=20)
+          ftp.login(os.environ["FTP_USER"], os.environ["FTP_PASSWORD"])
+          ftp.cwd(ftp_dir)
+          names = ftp.nlst()
+          ftp.voidcmd("TYPE I")
+
+          valid_eps = []
+          for name in names:
+              m = re.match(r"Uzak_Sehir_-_Episode_(\d+)\.mp4$", name)
+              if not m:
+                  continue
+              ep = int(m.group(1))
+              try:
+                  sz = ftp.size(name)
+              except Exception:
+                  sz = 0
+              if sz and sz > 150 * 1024 * 1024:
+                  valid_eps.append(ep)
+          ftp.quit()
+
+          max_ep = max(valid_eps) if valid_eps else (63 if "Terceira" in season else 28)
+          print(f"Último episódio válido no FTP ({ftp_dir}): EP {max_ep}")
+
+          found_eps = []
+          kanald_ready = []
+          headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+
+          for ep in range(max_ep + 1, max_ep + lookahead + 1):
+              url = f"https://turkish123.pro/uzak-sehir-episode-{ep}/"
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  resp = urllib.request.urlopen(req, timeout=15)
+                  body = resp.read(30000).decode("utf-8", "ignore").lower()
+                  final_url = resp.geturl().lower()
+                  if resp.status == 200 and f"episode-{ep}" in final_url and "<iframe" in body:
+                      print(f"🆕 EP {ep} disponível no Turkish123: {resp.geturl()}")
+                      found_eps.append(ep)
+                  else:
+                      print(f"EP {ep} ainda indisponível (soft check: status={resp.status}, url={final_url}).")
+                      break
+              except urllib.error.HTTPError as e:
+                  print(f"EP {ep} ainda não publicado (HTTP {e.code}).")
+                  break
+              except Exception as e:
+                  print(f"Erro ao checar EP {ep}: {e}")
+                  break
+
+              # Checa se a legenda oficial turca do Kanal D já existe também
+              for cand in (f"us{ep}rev.srt", f"us{ep}.srt"):
+                  kurl = f"https://cdn.duhnet.tv/C13/2013kanald/dizi/uzaksehir/{cand}"
+                  try:
+                      kreq = urllib.request.Request(kurl, method="HEAD", headers=headers)
+                      kresp = urllib.request.urlopen(kreq, timeout=10)
+                      if kresp.status == 200:
+                          kanald_ready.append(str(ep))
+                          break
+                  except Exception:
+                      pass
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"max_ep={max_ep}\n")
+              if found_eps:
+                  out.write("has_new=true\n")
+                  out.write(f"first_ep={found_eps[0]}\n")
+                  out.write(f"last_ep={found_eps[-1]}\n")
+                  out.write(f"kanald_ready={','.join(kanald_ready) if kanald_ready else 'ainda não'}\n")
+              else:
+                  out.write("has_new=false\n")
+          EOF
+
+      - name: Disparar download automático e notificar WhatsApp
+        if: ${{ steps.check.outputs.has_new == 'true' && env.DRY_RUN != 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVOLUTION_API_KEY: ${{ secrets.EVOLUTION_API_KEY }}
+          EVOLUTION_API_URL: ${{ secrets.EVOLUTION_API_URL || 'https://wa.luisices.com.br' }}
+          EVOLUTION_INSTANCE: ${{ secrets.EVOLUTION_INSTANCE || 'homeassistant' }}
+          WHATSAPP_RECIPIENT: ${{ secrets.WHATSAPP_RECIPIENT }}
+        run: |
+          FIRST_EP="${{ steps.check.outputs.first_ep }}"
+          LAST_EP="${{ steps.check.outputs.last_ep }}"
+          KANALD_INFO="${{ steps.check.outputs.kanald_ready }}"
+
+          echo "🚀 Disparando baixar_episodios_ftp.yml para EP ${FIRST_EP}..${LAST_EP} (${SEASON})..."
+          gh workflow run baixar_episodios_ftp.yml \
+            -f season="$SEASON" \
+            -f episode_start="$FIRST_EP" \
+            -f episode_end="$LAST_EP" \
+            -f network_mode="$NETWORK_MODE" \
+            -f skip_existing=true \
+            -f notify_whatsapp=true \
+            -f auto_subtitle=false
+
+          MSG=$(printf "🆕 *Novos episódios de Uzak Şehir detectados!* (%s)\n📥 Download automático iniciado: *EP %s a %s*\n📝 Legenda oficial Kanal D pronta: %s" \
+            "$SEASON" "$FIRST_EP" "$LAST_EP" "$KANALD_INFO")
+          python3 notificar_whatsapp.py "$MSG" --status info || true
+
+      - name: Desconectar da VPN
+        if: always()
+        uses: ./.github/actions/openvpn-disconnect
